@@ -30,6 +30,11 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&
 const eur = (n) => n.toFixed(2).replace('.', ',') + ' €';
 const norm = (s) => s.toLowerCase().replace(/ё/g, 'е').trim();
 
+// КЗП 86–101: аптечни категории. Най-евтиният артикул в такава
+// категория не е непременно лекарството, което човек търси.
+const isPharmacyCategory = (id) => /^(?:8[6-9]|9[0-9]|10[01])$/.test(String(id));
+const canCompare = (id) => !isPharmacyCategory(id) && Boolean(meta?.byId.has(id));
+
 const QUICK = ['хляб', 'мляко', 'олио', 'яйца', 'сирене', 'кашкавал', 'масло', 'захар', 'брашно', 'ориз', 'кафе', 'пилешко', 'картофи', 'домати', 'банани', 'ябълки'];
 
 // ---------- Данни ----------
@@ -71,6 +76,7 @@ function saveBasket() {
 }
 
 function addToBasket(id) {
+  if (!canCompare(id)) return;
   const item = basket.find((b) => b.id === id);
   if (item) item.qty++;
   else basket.push({ id, qty: 1 });
@@ -78,7 +84,13 @@ function addToBasket(id) {
 }
 
 function renderBasket() {
-  basket = basket.filter((b) => meta.byId.has(b.id));
+  const removedPharmacyItems = basket.some((b) => isPharmacyCategory(b.id));
+  basket = basket.filter((b) => canCompare(b.id));
+  if (removedPharmacyItems) {
+    store.set('basket', basket);
+    const note = $('pharmacyNote');
+    if (note) note.textContent = 'Запазените аптечни артикули са премахнати от списъка: не сравняваме лекарства по обща категория.';
+  }
   $('basket').innerHTML = basket
     .map(
       (b) => `<li data-id="${esc(b.id)}">
@@ -115,11 +127,11 @@ let matches = [];
 
 function search(q) {
   q = norm(q);
-  if (!q) return [];
+  if (!q || !meta) return [];
   const words = q.split(/\s+/);
   return meta.categories
     .map((c) => {
-      if (!words.every((w) => c.search.includes(w))) return null;
+      if (isPharmacyCategory(c.id) || !words.every((w) => c.search.includes(w))) return null;
       // по-напред: съвпадение в началото на името
       const score = (norm(c.name).startsWith(words[0]) ? 0 : 1) + (norm(c.name).includes(q) ? 0 : 1);
       return { c, score };
@@ -150,6 +162,7 @@ function renderSuggest() {
 }
 
 function pick(id) {
+  if (!canCompare(id)) return;
   addToBasket(id);
   $('q').value = '';
   sel = -1;
@@ -257,6 +270,8 @@ function updateGo() {
 // ---------- Сметката ----------
 
 async function run() {
+  const comparedBasket = basket.filter((b) => canCompare(b.id));
+  if (!me || !comparedBasket.length) return;
   const radius = Number($('radius').value);
   const here = Number.isFinite(me.lat) ? [me.lat, me.lon] : null;
 
@@ -282,7 +297,7 @@ async function run() {
     let total = 0;
     const lines = [];
     const missing = [];
-    for (const b of basket) {
+    for (const b of comparedBasket) {
       const it = s.it[b.id];
       if (it) {
         total += it[0] * b.qty;
@@ -404,3 +419,4 @@ document.querySelector('.seg').addEventListener('click', (e) => {
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
+
