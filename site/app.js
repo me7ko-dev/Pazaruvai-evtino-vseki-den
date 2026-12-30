@@ -26,6 +26,7 @@ let basketLabels = store.get('basketLabels', {}) || {};
 let me = null; // {lat, lon, label}
 let sortBy = 'price';
 let lastResults = null;
+let lastCoverage = { requested: 0, loaded: 0 };
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -55,7 +56,22 @@ async function loadCity(file) {
   if (!cityCache.has(file)) {
     cityCache.set(
       file,
-      fetch(`data/c/${file}.json`).then((r) => (r.ok ? r.json() : { stores: [] })).then((d) => d.stores),
+      fetch(`data/c/${file}.json`)
+        .then((r) => {
+          if (!r.ok) throw new Error('Цените за града не са достъпни');
+          return r.json();
+        })
+        .then((d) => {
+          if (!Array.isArray(d?.stores) || d.stores.some((s) => !s || !s.it || typeof s.it !== 'object' || Array.isArray(s.it))) {
+            throw new Error('Невалидни данни за града');
+          }
+          return d.stores;
+        })
+        .catch((err) => {
+          // Грешка не е празен каталог. Следващото сравнение опитва отново.
+          cityCache.delete(file);
+          throw err;
+        }),
     );
   }
   return cityCache.get(file);
@@ -305,7 +321,11 @@ async function run() {
   }
   $('go').disabled = true;
   $('go').textContent = 'Смятам…';
-  const stores = (await Promise.all([...files].map(loadCity))).flat();
+  // Един недостъпен град не блокира останалите и не става успешен празен каталог.
+  const outcomes = await Promise.allSettled([...files].map(loadCity));
+  const loaded = outcomes.filter((entry) => entry.status === 'fulfilled');
+  const stores = loaded.flatMap((entry) => entry.value);
+  lastCoverage = { requested: files.size, loaded: loaded.length };
   updateGo();
 
   const rows = [];
@@ -352,11 +372,16 @@ function render() {
   }
   const top = [...groups.values()].sort(sortBy === 'price' ? byPrice : byDist).slice(0, 10);
   const full = rows.filter((r) => !r.missing.length);
-  const cheapest = full.length ? Math.min(...full.map((r) => r.total)) : null;
+  const incomplete = lastCoverage.loaded < lastCoverage.requested;
+  const cheapest = !incomplete && full.length ? Math.min(...full.map((r) => r.total)) : null;
 
-  $('resultsNote').textContent = rows.length
-    ? `${rows.length} магазина до ${$('radius').value} км, ${full.length} от тях имат всичко. Цени от ${fmtDate(meta.date)}.`
-    : `Няма магазини с данни до ${$('radius').value} км. Увеличи разстоянието или избери друг град.`;
+  const heading = document.querySelector('.results-head h2');
+  if (heading) heading.textContent = incomplete ? 'Магазини с налични данни' : 'Най-изгодни магазини';
+  $('resultsNote').textContent = incomplete
+    ? `Непълни данни: заредени са ${lastCoverage.loaded} от ${lastCoverage.requested} града. Показаните цени не доказват кой магазин е най-евтин. Опитай отново.`
+    : rows.length
+      ? `${rows.length} магазина до ${$('radius').value} км, ${full.length} от тях имат всичко. Цени от ${fmtDate(meta.date)}.`
+      : `Няма магазини с данни до ${$('radius').value} км. Увеличи разстоянието или избери друг град.`;
 
   $('resultList').innerHTML = top
     .map((r, i) => {
@@ -381,9 +406,9 @@ function render() {
         .concat(r.missing.map((id) => `<li class="miss"><span>${esc(catName(id))}</span><span>няма данни</span></li>`))
         .join('');
       const dest = s.ll ? `${s.ll[0]},${s.ll[1]}` : encodeURIComponent(`${s.ch} ${s.addr}`);
-      return `<li class="res ${i === 0 && sortBy === 'price' && !r.missing.length ? 'best' : ''}">
+      return `<li class="res ${!incomplete && i === 0 && sortBy === 'price' && !r.missing.length ? 'best' : ''}">
         <div class="res-top">
-          <span class="rank">${i + 1}</span>
+          <span class="rank">${incomplete ? "–" : i + 1}</span>
           <div class="res-main">
             <div class="chain">${esc(s.ch)}</div>
             <div class="addr">${esc(s.addr)}</div>
