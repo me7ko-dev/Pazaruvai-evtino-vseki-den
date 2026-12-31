@@ -27,6 +27,17 @@ let me = null; // {lat, lon, label}
 let sortBy = 'price';
 let lastResults = null;
 let lastCoverage = { requested: 0, loaded: 0 };
+let comparisonGeneration = 0;
+let comparisonPending = false;
+
+// Само заявката за текущите продукти, място и радиус може да показва резултат.
+function invalidateComparison() {
+  comparisonGeneration++;
+  comparisonPending = false;
+  lastResults = null;
+  lastCoverage = { requested: 0, loaded: 0 };
+  $('results').hidden = true;
+}
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -92,6 +103,7 @@ const catName = (id) => meta?.byId.get(id)?.name || savedLabel(id) || `Прод�
 // ---------- Списък ----------
 
 function saveBasket() {
+  invalidateComparison();
   store.set('basket', basket);
   renderBasket();
 }
@@ -116,10 +128,7 @@ function renderBasket() {
   }
   basketLabels = Object.fromEntries(basket.map(b => [b.id, meta?.byId.get(b.id)?.name || savedLabel(b.id)]).filter(([, label]) => label));
   store.set('basketLabels', basketLabels);
-  if (basket.some(b => !canCompare(b.id))) {
-    lastResults = null;
-    $('results').hidden = true;
-  }
+  if (removedPharmacyItems || basket.some(b => !canCompare(b.id))) invalidateComparison();
   $('basket').innerHTML = basket
     .map(
       (b) => `<li data-id="${esc(b.id)}">
@@ -142,7 +151,7 @@ $('basket').addEventListener('click', (e) => {
   if (!btn) return;
   const id = btn.closest('li').dataset.id;
   const item = basket.find((b) => b.id === id);
-  if (!item) return;
+  if (!item || !['plus', 'minus', 'del'].includes(btn.dataset.act)) return;
   if (btn.dataset.act === 'plus') item.qty++;
   if (btn.dataset.act === 'minus') item.qty--;
   if (btn.dataset.act === 'del' || item.qty < 1) basket = basket.filter((b) => b !== item);
@@ -246,6 +255,7 @@ $('chips').addEventListener('click', (e) => {
 // ---------- Местоположение ----------
 
 function setMe(m) {
+  invalidateComparison();
   me = m;
   store.set('me', m);
   $('locStatus').textContent = m ? `Търся около: ${m.label}` : '';
@@ -282,7 +292,10 @@ $('city').addEventListener('change', () => {
 
 $('radius').addEventListener('change', () => {
   store.set('radius', $('radius').value);
-  if (lastResults) run();
+  const repeat = comparisonPending || lastResults !== null;
+  invalidateComparison();
+  updateGo();
+  if (repeat) return run();
 });
 
 function renderCities() {
@@ -294,6 +307,11 @@ function renderCities() {
 }
 
 function updateGo() {
+  if (comparisonPending) {
+    $('go').disabled = true;
+    $('go').textContent = 'Смятам…';
+    return;
+  }
   const missing = basket.some(b => !canCompare(b.id));
   $('go').disabled = !meta || !basket.length || !me || missing;
   $('go').textContent = !meta ? 'Цените не са заредени' : !basket.length ? 'Добави продукти в списъка' :
@@ -303,9 +321,13 @@ function updateGo() {
 // ---------- Сметката ----------
 
 async function run() {
-  const comparedBasket = basket.filter((b) => !isPharmacyCategory(b.id));
+  const comparedBasket = basket.filter((b) => !isPharmacyCategory(b.id)).map(({ id, qty }) => ({ id, qty }));
   // Не показваме частична сметка като цена за целия списък.
   if (!me || !comparedBasket.length || comparedBasket.some(b => !canCompare(b.id))) return;
+  invalidateComparison();
+  const generation = comparisonGeneration;
+  comparisonPending = true;
+  updateGo();
   const radius = Number($('radius').value);
   const here = Number.isFinite(me.lat) ? [me.lat, me.lon] : null;
 
@@ -319,10 +341,10 @@ async function run() {
       if (near) files.add(near.file);
     }
   }
-  $('go').disabled = true;
-  $('go').textContent = 'Смятам…';
   // Един недостъпен град не блокира останалите и не става успешен празен каталог.
   const outcomes = await Promise.allSettled([...files].map(loadCity));
+  if (generation !== comparisonGeneration) return;
+  comparisonPending = false;
   const loaded = outcomes.filter((entry) => entry.status === 'fulfilled');
   const stores = loaded.flatMap((entry) => entry.value);
   lastCoverage = { requested: files.size, loaded: loaded.length };
