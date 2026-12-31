@@ -12,7 +12,7 @@ function deferred() {
 }
 
 function cityResponse(name, ll, bread, rice) {
-  return { ok: true, json: async () => ({ stores: [{
+  return { ok: true, json: async () => ({ date: '2026-12-30', stores: [{
     ch: name, addr: 'Тестов адрес', ll, it: {
       1: [bread, 'Хляб', 0], 2: [rice, 'Ориз', 0],
     },

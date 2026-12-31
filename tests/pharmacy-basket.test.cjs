@@ -27,7 +27,7 @@ async function app(saved = [], hasNote = true, options = {}) {
         { id: '96', name: 'Аспирин', kw: ['ацетизал', 'аналгин'] },
         { id: '101', name: 'Капки за уши', kw: [] },
       ],
-    }) : { stores: [{ ch: 'Тестов магазин', addr: 'Тестов адрес',
+    }) : { date: '2026-12-05', stores: [{ ch: 'Тестов магазин', addr: 'Тестов адрес',
       it: { 1: [2, 'Хляб', 0], 96: [1, 'Проалгин', 0] } }] } }),
   });
   const run = (code) => vm.runInContext(code, ctx);

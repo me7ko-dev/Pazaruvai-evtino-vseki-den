@@ -5,8 +5,8 @@ const vm = require('node:vm');
 const { test } = require('node:test');
 const src = fs.readFileSync(path.join(__dirname, '../site/app.js'), 'utf8');
 
-function cityResponse(price) {
-  return { ok: true, json: async () => ({ stores: [{
+function cityResponse(price, date = '2026-12-30') {
+  return { ok: true, json: async () => ({ date, stores: [{
     ch: 'Тест ' + price, addr: 'Тестов адрес', ll: [42, 23], it: { 1: [price, 'Хляб', 0] },
   }] }) };
 }
@@ -88,11 +88,65 @@ test('all cities unavailable is not a no-shops result; retry is enabled', async 
 
 test('a successful empty city dataset is not an outage', async () => {
   const { click, element, calls } = await start({
-    'data/c/b.json': [() => ({ ok: true, json: async () => ({ stores: [] }) })],
+    'data/c/b.json': [() => ({ ok: true, json: async () => ({ date: '2026-12-30', stores: [] }) })],
   });
   await click();
   assert.doesNotMatch(element('resultsNote').textContent, /непълн/i);
   assert.match(element('resultList').innerHTML, /class="res best"/);
   await click();
   assert.equal(calls.get('data/c/b.json'), 1);
+});
+
+test('mixed dated city prices do not inherit metadata date or get a winner', async () => {
+  const { click, element, calls } = await start({
+    'data/c/b.json': [() => cityResponse(1, '2026-12-28')],
+  });
+  await click();
+  assert.match(element('resultsNote').textContent, /различни дати/i);
+  assert.match(element('resultList').innerHTML, /28\.12\.2026/);
+  assert.match(element('resultList').innerHTML, /30\.12\.2026/);
+  assert.doesNotMatch(element('resultList').innerHTML, /class="res best"/);
+  assert.doesNotMatch(element('resultList').innerHTML, /class="rank">1</);
+  await click();
+  assert.equal(calls.get('data/c/b.json'), 2);
+  assert.match(element('resultsNote').textContent, /Цени от 30\.12\.2026/);
+  assert.match(element('resultList').innerHTML, /class="res best"/);
+});
+test('legacy undated city stays usable but does not claim metadata date', async () => {
+  const { click, element } = await start({
+    'data/c/b.json': [() => cityResponse(1, null)],
+  });
+  await click();
+  assert.match(element('resultsNote').textContent, /неизвестна дата/i);
+  assert.match(element('resultList').innerHTML, /неизвестна дата/i);
+  assert.doesNotMatch(element('resultsNote').textContent, /Цени от 30\.12\.2026/);
+  assert.doesNotMatch(element('resultList').innerHTML, /class="res best"/);
+  assert.match(element('resultList').innerHTML, /2,00 €/);
+});
+test('newer city date than metadata also blocks single-date comparison', async () => {
+  const { click, element } = await start({
+    'data/c/b.json': [() => cityResponse(1, '2026-12-31')],
+  });
+  await click();
+  assert.match(element('resultsNote').textContent, /различни дати/i);
+  assert.match(element('resultList').innerHTML, /31\.12\.2026/);
+  assert.doesNotMatch(element('resultList').innerHTML, /class="res best"/);
+});
+
+test('equal chain totals from different source dates are not grouped as identical prices', async () => {
+  const { click, element } = await start({
+    'data/c/b.json': [() => cityResponse(3, '2026-12-28')],
+  });
+  await click();
+  assert.equal((element('resultList').innerHTML.match(/class="res /g) || []).length, 2);
+  assert.doesNotMatch(element('resultList').innerHTML, /още 1 магазин/);
+});
+test('impossible source date is treated as unknown', async () => {
+  const { click, element } = await start({
+    'data/c/b.json': [() => cityResponse(1, '2026-02-31')],
+  });
+  await click();
+  assert.match(element('resultsNote').textContent, /неизвестна дата/i);
+  assert.doesNotMatch(element('resultList').innerHTML, /31\.02\.2026/);
+  assert.doesNotMatch(element('resultList').innerHTML, /class="res best"/);
 });
