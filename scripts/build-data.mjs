@@ -428,7 +428,7 @@ async function main() {
     let file = /^\d{5}$/.test(key) ? `${slug(c.name)}-${key}` : slug(c.name);
     while (usedSlugs.has(file)) file += '-2';
     usedSlugs.add(file);
-    fs.writeFileSync(path.join(OUT, 'c', `${file}.json`), JSON.stringify({ stores: list }));
+    fs.writeFileSync(path.join(OUT, 'c', `${file}.json`), JSON.stringify({ date: src.date, stores: list }));
     cityIndex.push({ name: c.name, ll: c.ll, n: list.length, file });
   }
   cityIndex.sort((a, b) => a.name.localeCompare(b.name, 'bg'));

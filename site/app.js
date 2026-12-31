@@ -19,11 +19,25 @@ const store = {
 };
 
 let meta = null; // категории, вериги, градове
-const cityCache = new Map(); // файл → магазини
+const cityCache = new Map(); // файл → магазини и дата на източника
 let basket = store.get('basket', []); // [{id, qty}]
+// Само имената от последния успешен каталог, не цени.
+let basketLabels = store.get('basketLabels', {}) || {};
 let me = null; // {lat, lon, label}
 let sortBy = 'price';
 let lastResults = null;
+let lastCoverage = { requested: 0, loaded: 0, unknownDate: false, differentDate: false };
+let comparisonGeneration = 0;
+let comparisonPending = false;
+
+// Само заявката за текущите продукти, място и радиус може да показва резултат.
+function invalidateComparison() {
+  comparisonGeneration++;
+  comparisonPending = false;
+  lastResults = null;
+  lastCoverage = { requested: 0, loaded: 0, unknownDate: false, differentDate: false };
+  $('results').hidden = true;
+}
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -39,19 +53,47 @@ const QUICK = ['хляб', 'мляко', 'олио', 'яйца', 'сирене',
 
 // ---------- Данни ----------
 
+function sourceDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const time = Date.parse(value + 'T00:00:00Z');
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value ? value : null;
+}
+
 async function loadMeta() {
   const res = await fetch('data/meta.json', { cache: 'no-cache' });
   if (!res.ok) throw new Error('Няма данни');
-  meta = await res.json();
-  meta.byId = new Map(meta.categories.map((c) => [c.id, c]));
-  for (const c of meta.categories) c.search = norm([c.name, ...c.kw].join(' '));
+  const next = await res.json();
+  if (!Array.isArray(next?.categories) || !Array.isArray(next.cities) || !Array.isArray(next.chains)) throw new Error('Невалидни данни');
+  next.date = sourceDate(next.date);
+  next.byId = new Map(next.categories.map((c) => [c.id, c]));
+  for (const c of next.categories) c.search = norm([c.name, ...c.kw].join(' '));
+  meta = next;
 }
 
 async function loadCity(file) {
   if (!cityCache.has(file)) {
     cityCache.set(
       file,
-      fetch(`data/c/${file}.json`).then((r) => (r.ok ? r.json() : { stores: [] })).then((d) => d.stores),
+      fetch(`data/c/${file}.json`)
+        .then((r) => {
+          if (!r.ok) throw new Error('Цените за града не са достъпни');
+          return r.json();
+        })
+        .then((d) => {
+          if (!Array.isArray(d?.stores) || d.stores.some((s) => !s || !s.it || typeof s.it !== 'object' || Array.isArray(s.it))) {
+            throw new Error('Невалидни данни за града');
+          }
+          const date = sourceDate(d.date);
+          // Не задържаме неизвестни/несъвпадащи данни в паметта: следващото
+          // сравнение трябва да може да вземе новата версия.
+          if (!date || date !== meta?.date) cityCache.delete(file);
+          return { stores: d.stores, date };
+        })
+        .catch((err) => {
+          // Грешка не е празен каталог. Следващото сравнение опитва отново.
+          cityCache.delete(file);
+          throw err;
+        }),
     );
   }
   return cityCache.get(file);
@@ -66,11 +108,13 @@ function km(a, b) {
   return 2 * R * Math.asin(Math.sqrt(h));
 }
 
-const catName = (id) => meta.byId.get(id)?.name || `Продукт ${id}`;
+const savedLabel = (id) => typeof basketLabels[id] === 'string' ? basketLabels[id] : '';
+const catName = (id) => meta?.byId.get(id)?.name || savedLabel(id) || `Продукт ${id}`;
 
 // ---------- Списък ----------
 
 function saveBasket() {
+  invalidateComparison();
   store.set('basket', basket);
   renderBasket();
 }
@@ -85,16 +129,21 @@ function addToBasket(id) {
 
 function renderBasket() {
   const removedPharmacyItems = basket.some((b) => isPharmacyCategory(b.id));
-  basket = basket.filter((b) => canCompare(b.id));
+  // Липсваща категория в днешния каталог не означава, че човекът
+  // е изтрил продукта. Пазим количеството; само аптечните редове са изключени.
+  basket = basket.filter((b) => !isPharmacyCategory(b.id));
   if (removedPharmacyItems) {
     store.set('basket', basket);
     const note = $('pharmacyNote');
     if (note) note.textContent = 'Запазените аптечни артикули са премахнати от списъка: не сравняваме лекарства по обща категория.';
   }
+  basketLabels = Object.fromEntries(basket.map(b => [b.id, meta?.byId.get(b.id)?.name || savedLabel(b.id)]).filter(([, label]) => label));
+  store.set('basketLabels', basketLabels);
+  if (removedPharmacyItems || basket.some(b => !canCompare(b.id))) invalidateComparison();
   $('basket').innerHTML = basket
     .map(
       (b) => `<li data-id="${esc(b.id)}">
-        <span class="name">${esc(catName(b.id))}</span>
+        <span class="name">${esc(catName(b.id))}${canCompare(b.id) ? '' : ' <small class="muted">(Няма данни)</small>'}</span>
         <span class="qty">
           <button type="button" data-act="minus" aria-label="По-малко">−</button>
           <span>${b.qty}</span>
@@ -113,7 +162,7 @@ $('basket').addEventListener('click', (e) => {
   if (!btn) return;
   const id = btn.closest('li').dataset.id;
   const item = basket.find((b) => b.id === id);
-  if (!item) return;
+  if (!item || !['plus', 'minus', 'del'].includes(btn.dataset.act)) return;
   if (btn.dataset.act === 'plus') item.qty++;
   if (btn.dataset.act === 'minus') item.qty--;
   if (btn.dataset.act === 'del' || item.qty < 1) basket = basket.filter((b) => b !== item);
@@ -217,6 +266,7 @@ $('chips').addEventListener('click', (e) => {
 // ---------- Местоположение ----------
 
 function setMe(m) {
+  invalidateComparison();
   me = m;
   store.set('me', m);
   $('locStatus').textContent = m ? `Търся около: ${m.label}` : '';
@@ -224,6 +274,7 @@ function setMe(m) {
 }
 
 $('locBtn').addEventListener('click', () => {
+  if (!meta) { $('locStatus').textContent = 'Първо зареди цените.'; return; }
   if (!navigator.geolocation) {
     $('locStatus').textContent = 'Браузърът не дава местоположение. Избери град.';
     return;
@@ -245,13 +296,17 @@ $('locBtn').addEventListener('click', () => {
 });
 
 $('city').addEventListener('change', () => {
+  if (!meta) return;
   const c = meta.cities.find((x) => x.file === $('city').value);
   setMe(c ? { lat: c.ll?.[0], lon: c.ll?.[1], city: c.file, label: c.name } : null);
 });
 
 $('radius').addEventListener('change', () => {
   store.set('radius', $('radius').value);
-  if (lastResults) run();
+  const repeat = comparisonPending || lastResults !== null;
+  invalidateComparison();
+  updateGo();
+  if (repeat) return run();
 });
 
 function renderCities() {
@@ -263,15 +318,27 @@ function renderCities() {
 }
 
 function updateGo() {
-  $('go').disabled = !meta || !basket.length || !me;
-  $('go').textContent = !basket.length ? 'Добави продукти в списъка' : !me ? 'Избери къде пазаруваш' : 'Къде е най-евтино?';
+  if (comparisonPending) {
+    $('go').disabled = true;
+    $('go').textContent = 'Смятам…';
+    return;
+  }
+  const missing = basket.some(b => !canCompare(b.id));
+  $('go').disabled = !meta || !basket.length || !me || missing;
+  $('go').textContent = !meta ? 'Цените не са заредени' : !basket.length ? 'Добави продукти в списъка' :
+    missing ? 'Няма данни за част от списъка' : !me ? 'Избери къде пазаруваш' : 'Къде е най-евтино?';
 }
 
 // ---------- Сметката ----------
 
 async function run() {
-  const comparedBasket = basket.filter((b) => canCompare(b.id));
-  if (!me || !comparedBasket.length) return;
+  const comparedBasket = basket.filter((b) => !isPharmacyCategory(b.id)).map(({ id, qty }) => ({ id, qty }));
+  // Не показваме частична сметка като цена за целия списък.
+  if (!me || !comparedBasket.length || comparedBasket.some(b => !canCompare(b.id))) return;
+  invalidateComparison();
+  const generation = comparisonGeneration;
+  comparisonPending = true;
+  updateGo();
   const radius = Number($('radius').value);
   const here = Number.isFinite(me.lat) ? [me.lat, me.lon] : null;
 
@@ -285,13 +352,21 @@ async function run() {
       if (near) files.add(near.file);
     }
   }
-  $('go').disabled = true;
-  $('go').textContent = 'Смятам…';
-  const stores = (await Promise.all([...files].map(loadCity))).flat();
+  // Един недостъпен град не блокира останалите и не става успешен празен каталог.
+  const outcomes = await Promise.allSettled([...files].map(loadCity));
+  if (generation !== comparisonGeneration) return;
+  comparisonPending = false;
+  const loaded = outcomes.filter((entry) => entry.status === 'fulfilled');
+  const stores = loaded.flatMap(({ value }) => value.stores.map(s => ({ s, date: value.date })));
+  lastCoverage = {
+    requested: files.size, loaded: loaded.length,
+    unknownDate: !meta.date || loaded.some(({ value }) => !value.date),
+    differentDate: loaded.some(({ value }) => value.date && meta.date && value.date !== meta.date),
+  };
   updateGo();
 
   const rows = [];
-  for (const s of stores) {
+  for (const { s, date } of stores) {
     const dist = here && s.ll ? km(here, s.ll) : null;
     if (dist != null && dist > radius) continue;
     let total = 0;
@@ -305,7 +380,7 @@ async function run() {
       } else missing.push(b.id);
     }
     if (!lines.length) continue;
-    rows.push({ s, dist, total, lines, missing });
+    rows.push({ s, date, dist, total, lines, missing });
   }
   lastResults = rows;
   render();
@@ -324,7 +399,7 @@ function render() {
   // сметка стават един ред – най-близкият от тях, плюс „още N магазина“.
   const groups = new Map();
   for (const r of rows) {
-    const key = `${r.s.ch}|${r.total.toFixed(2)}|${r.missing.join(',')}`;
+    const key = `${r.s.ch}|${r.total.toFixed(2)}|${r.missing.join(',')}|${r.date || ''}`;
     const g = groups.get(key);
     if (!g) groups.set(key, { ...r, more: 0 });
     else {
@@ -334,11 +409,24 @@ function render() {
   }
   const top = [...groups.values()].sort(sortBy === 'price' ? byPrice : byDist).slice(0, 10);
   const full = rows.filter((r) => !r.missing.length);
-  const cheapest = full.length ? Math.min(...full.map((r) => r.total)) : null;
+  const incomplete = lastCoverage.loaded < lastCoverage.requested;
+  const uncertainDates = lastCoverage.unknownDate || lastCoverage.differentDate;
+  const unranked = incomplete || uncertainDates;
+  const dateWarning = [
+    lastCoverage.unknownDate ? 'Има цени с неизвестна дата.' : '',
+    lastCoverage.differentDate ? 'Заредените пакети и каталогът са от различни дати.' : '',
+  ].filter(Boolean).join(' ');
+  const cheapest = !unranked && full.length ? Math.min(...full.map((r) => r.total)) : null;
 
-  $('resultsNote').textContent = rows.length
-    ? `${rows.length} магазина до ${$('radius').value} км, ${full.length} от тях имат всичко. Цени от ${fmtDate(meta.date)}.`
-    : `Няма магазини с данни до ${$('radius').value} км. Увеличи разстоянието или избери друг град.`;
+  const heading = document.querySelector('.results-head h2');
+  if (heading) heading.textContent = unranked ? 'Магазини с налични данни' : 'Най-изгодни магазини';
+  $('resultsNote').textContent = incomplete
+    ? `Непълни данни: заредени са ${lastCoverage.loaded} от ${lastCoverage.requested} града. Показаните цени не доказват кой магазин е най-евтин. Опитай отново. ${dateWarning}`.trim()
+    : uncertainDates
+      ? `${dateWarning} Показаните суми са ориентировъчни, не доказват кой магазин е най-евтин. Опитай отново.`
+    : rows.length
+      ? `${rows.length} магазина до ${$('radius').value} км, ${full.length} от тях имат всичко. Цени от ${fmtDate(meta.date)}.`
+      : `Няма магазини с данни до ${$('radius').value} км. Увеличи разстоянието или избери друг град.`;
 
   $('resultList').innerHTML = top
     .map((r, i) => {
@@ -354,6 +442,7 @@ function render() {
       const status = r.missing.length
         ? `<span class="tag warn">липсва: ${esc(r.missing.map(catName).join(', '))}</span>`
         : `<span class="tag ok">има всичко</span>`;
+      const priceDate = uncertainDates ? `<span class="tag warn">${r.date ? 'Цени от ' + fmtDate(r.date) : 'Неизвестна дата на цените'}</span>` : '';
       const promos = r.lines.filter((l) => l.promo).length;
       const lines = r.lines
         .map(
@@ -363,16 +452,16 @@ function render() {
         .concat(r.missing.map((id) => `<li class="miss"><span>${esc(catName(id))}</span><span>няма данни</span></li>`))
         .join('');
       const dest = s.ll ? `${s.ll[0]},${s.ll[1]}` : encodeURIComponent(`${s.ch} ${s.addr}`);
-      return `<li class="res ${i === 0 && sortBy === 'price' && !r.missing.length ? 'best' : ''}">
+      return `<li class="res ${!unranked && i === 0 && sortBy === 'price' && !r.missing.length ? 'best' : ''}">
         <div class="res-top">
-          <span class="rank">${i + 1}</span>
+          <span class="rank">${unranked ? "–" : i + 1}</span>
           <div class="res-main">
             <div class="chain">${esc(s.ch)}</div>
             <div class="addr">${esc(s.addr)}</div>
           </div>
           <div class="sum"><b>${eur(r.total)}</b><span class="diff">${diff}</span></div>
         </div>
-        <div class="tags">${dist}${status}${more}${promos ? `<span class="tag">${promos} в промоция</span>` : ''}</div>
+        <div class="tags">${dist}${status}${more}${priceDate}${promos ? `<span class="tag">${promos} в промоция</span>` : ''}</div>
         <details><summary>Какво влиза в сумата</summary><p class="muted small">Най-евтиният продукт от всяка група в този магазин.</p><ul class="lines">${lines}</ul></details>
         <a class="route" href="https://www.google.com/maps/dir/?api=1&destination=${dest}" target="_blank" rel="noopener">Маршрут до магазина →</a>
       </li>`;
@@ -398,13 +487,14 @@ document.querySelector('.seg').addEventListener('click', (e) => {
 
 (async () => {
   $('radius').value = store.get('radius', '5');
+  renderBasket(); // списъкът остава видим и ако каталогът не се зареди
   try {
     await loadMeta();
   } catch {
     $('dataDate').textContent = 'Цените не се заредиха. Провери интернета.';
     return;
   }
-  $('dataDate').textContent = `Цени от ${fmtDate(meta.date)} · ${meta.chains.length} вериги`;
+  $('dataDate').textContent = `Каталог: ${meta.date ? fmtDate(meta.date) : 'неизвестна дата'} · ${meta.chains.length} вериги`;
   renderCities();
   renderChips();
   renderBasket();
